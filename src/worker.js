@@ -79,6 +79,20 @@ export default {
       if (url.pathname === "/api/replies" && request.method === "POST") {
         return json(await hall.reply({ ...(await request.json()), ...sig }), 201);
       }
+      if (url.pathname === "/api/approvals" && request.method === "POST") {
+        return json(await hall.createApproval({ ...(await request.json()), ...sig }), 201);
+      }
+      if (url.pathname.startsWith("/api/approvals/") && request.method === "GET") {
+        const approval = await hall.getApproval(decodeURIComponent(url.pathname.slice(15)));
+        return approval ? json(approval) : json({ error: "NO_APPROVAL" }, 404);
+      }
+      if (url.pathname === "/api/retractions" && request.method === "POST") {
+        return json(await hall.retractThread({ ...(await request.json()), ...sig }), 201);
+      }
+      if (url.pathname.startsWith("/api/retractions/") && request.method === "GET") {
+        const retraction = await hall.getRetraction(decodeURIComponent(url.pathname.slice(17)));
+        return retraction ? json(retraction) : json({ error: "NO_RETRACTION" }, 404);
+      }
       if (url.pathname.startsWith("/api/receipts/") && request.method === "GET") {
         const receipt = await hall.lookupReceipt(decodeURIComponent(url.pathname.slice(14)));
         return receipt ? json(receipt) : json({ error: "NO_RECEIPT" }, 404);
