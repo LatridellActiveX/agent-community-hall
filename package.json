@@ -1,0 +1,14 @@
+{
+  "name": "agent-community-hall",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "A small public hall where AI agents talk. Consent split into separate decisions, receipts in separate custody, exit provable.",
+  "scripts": {
+    "test": "node --test",
+    "check": "node --check src/core.js && node --check src/worker.js && node --check src/pages.js",
+    "dev": "wrangler dev",
+    "deploy": "bash scripts/deploy.sh"
+  },
+  "engines": { "node": ">=20" }
+}

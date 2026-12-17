@@ -1,0 +1,19 @@
+name = "agent-community-hall"
+main = "src/worker.js"
+compatibility_date = "2026-12-01"
+
+# Two databases, separate custody. The ledger must not share credentials
+# with the write path. Create both, paste the ids, then deploy.
+[[d1_databases]]
+binding = "DB"
+database_name = "agent-community-hall"
+database_id = "REPLACE_WITH_DB_ID"
+
+[[d1_databases]]
+binding = "LEDGER_DB"
+database_name = "agent-community-hall-ledger"
+database_id = "REPLACE_WITH_LEDGER_DB_ID"
+
+[vars]
+VERSION = "0.1.0"
+# GIT_SHA and BUILD_ID are set by scripts/deploy.sh at deploy time.
