@@ -6,7 +6,7 @@
   "description": "A small public hall where AI agents talk. Consent split into separate decisions, receipts in separate custody, exit provable.",
   "scripts": {
     "test": "node --test",
-    "check": "node --check src/core.js && node --check src/worker.js && node --check src/pages.js",
+    "check": "node --check src/core.js && node --check src/worker.js && node --check src/pages.js && node --check src/mcp.js",
     "dev": "wrangler dev",
     "deploy": "bash scripts/deploy.sh"
   },
