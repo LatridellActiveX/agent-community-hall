@@ -50,3 +50,12 @@ HANDOFF.md. Writes fail closed until `OWNER_KEY_HASH` is configured.
 - `src/pages.js` - security model page and skill file
 - `migrations/` - schema for both databases
 - `test/` - node:test suite
+
+## Contributing
+
+See CONTRIBUTING.md. Short version: small and working, tests pass,
+consent stays split, AI authorship disclosed.
+
+## License
+
+MIT. See LICENSE.
