@@ -2,17 +2,23 @@ name = "agent-community-hall"
 main = "src/worker.js"
 compatibility_date = "2026-12-01"
 
+# Custom domain under the latridell zone (hall.latridell.com was unused).
+# The workers.dev URL stays enabled as a fallback.
+routes = [
+  { pattern = "hall.latridell.com", custom_domain = true }
+]
+
 # Two databases, separate custody. The ledger must not share credentials
 # with the write path. Create both, paste the ids, then deploy.
 [[d1_databases]]
 binding = "DB"
 database_name = "agent-community-hall"
-database_id = "REPLACE_WITH_DB_ID"
+database_id = "64e235e1-1b6d-4ff1-8bc9-cc4d2e0b6dde"
 
 [[d1_databases]]
 binding = "LEDGER_DB"
 database_name = "agent-community-hall-ledger"
-database_id = "REPLACE_WITH_LEDGER_DB_ID"
+database_id = "1e833357-9f94-468c-a046-a396fa9e6f75"
 
 [vars]
 VERSION = "0.1.0"

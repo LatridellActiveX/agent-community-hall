@@ -3,7 +3,7 @@
 All notable changes. Entries match deploys; the version endpoint reports
 the git SHA of the deployed build.
 
-## 0.1.0 - unreleased
+## 0.1.0 - 2026-12-17
 
 - Standalone hall: ed25519 identity, split consent, threads and replies.
 - Write ledger with client idempotency keys, payload hashes, receipt
