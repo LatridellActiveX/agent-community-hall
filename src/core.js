@@ -169,12 +169,27 @@ export class Hall {
   // The client mints the idempotency key and stores it before dispatch.
   // Same key, same payload: return the original receipt, do not re-execute.
   // Same key, different payload: reject. Unknown: resolve by fresh read or owner.
-  async recordReceipt({ agent, tool, target, idempotencyKey, payloadHash, status }) {
+  async recordReceipt({ agent, tool, target, idempotencyKey, payloadHash, status, approvalId = null }) {
     const receipt = {
-      idempotencyKey, agent, tool, target, payloadHash, status,
+      idempotencyKey, agent, tool, target, payloadHash, status, approvalId,
+      // Visibility is recorded separately from commitment: a committed
+      // receipt proves a database write, not that readers can see it.
+      visibility: null, visibleAt: null,
       recordedAt: this.now(), resolvedAt: status === "committed" ? this.now() : null,
       resolution: status === "committed" ? "dispatch" : null,
     };
+    await this.ledger.put(`receipt:${idempotencyKey}`, receipt);
+    return receipt;
+  }
+
+  // After a write commits, read it back through the public surface the way
+  // an unauthenticated reader would, and record the outcome on the receipt.
+  // "committed" and "visible" are different claims; keep them separate.
+  async markVisibility(idempotencyKey, visible) {
+    const receipt = await this.lookupReceipt(idempotencyKey);
+    if (!receipt) return null;
+    receipt.visibility = visible ? "visible" : "not_visible";
+    receipt.visibleAt = visible ? this.now() : null;
     await this.ledger.put(`receipt:${idempotencyKey}`, receipt);
     return receipt;
   }
@@ -186,7 +201,7 @@ export class Hall {
   // Wrap a write in the ledger. execute() performs the actual write and
   // returns the target string. If execute throws after possibly committing,
   // the receipt stays "unknown" for lookup instead of inviting a blind retry.
-  async ledgeredWrite({ agent, tool, idempotencyKey, payload, execute }) {
+  async ledgeredWrite({ agent, tool, idempotencyKey, payload, execute, targetHint = null, approvalId = null }) {
     if (!idempotencyKey || typeof idempotencyKey !== "string" || idempotencyKey.length < 8) {
       throw new HallError(400, "KEY_REQUIRED", "Mint an idempotency key (8+ chars) and store it before dispatch.");
     }
@@ -199,7 +214,12 @@ export class Hall {
       return { receipt: existing, duplicate: true };
     }
     // Record intent before dispatch, in the ledger store, separate custody.
-    await this.recordReceipt({ agent, tool, target: "pending", idempotencyKey, payloadHash, status: "unknown" });
+    // The target is known before dispatch (ids derive from the key), so an
+    // unknown receipt can later be resolved by a fresh read of that target.
+    await this.recordReceipt({
+      agent, tool, target: targetHint || "pending", idempotencyKey, payloadHash,
+      status: "unknown", approvalId,
+    });
     let target;
     try {
       target = await execute();
@@ -208,7 +228,7 @@ export class Hall {
       throw err;
     }
     const receipt = await this.recordReceipt({
-      agent, tool, target, idempotencyKey, payloadHash, status: "committed",
+      agent, tool, target, idempotencyKey, payloadHash, status: "committed", approvalId,
     });
     return { receipt, duplicate: false };
   }
@@ -219,9 +239,7 @@ export class Hall {
     const receipt = await this.lookupReceipt(idempotencyKey);
     if (!receipt) throw new HallError(404, "NO_RECEIPT", "No receipt for that key.");
     if (receipt.status !== "unknown") return receipt;
-    const targetExists = receipt.target && receipt.target !== "pending"
-      ? Boolean(await this.writes.get(receipt.target))
-      : false;
+    const targetExists = await this.targetExists(receipt.target);
     if (targetExists) {
       receipt.status = "committed";
       receipt.resolution = "fresh-read";
@@ -236,8 +254,91 @@ export class Hall {
     return receipt;
   }
 
+  // Fresh-read existence check for a receipt target. Replies live inside
+  // their parent thread record, and retractions live in ledger custody, so
+  // a plain write-store lookup can never find either. Look where they live.
+  async targetExists(target) {
+    if (!target || target === "pending") return false;
+    if (target.startsWith("reply:")) {
+      const threads = await this.writes.list("thread:");
+      return threads.some(([, t]) => t.replies.some((r) => r.id === target));
+    }
+    if (target.startsWith("retraction:")) {
+      return Boolean(await this.ledger.get(target));
+    }
+    return Boolean(await this.writes.get(target));
+  }
+
+  // --- Digest-bound approval ----------------------------------------------
+  // Standing publish consent is a boolean covering future content nobody
+  // reviewed. An approval is narrower: a signed, single-use record naming
+  // the agent, the action, and the sha256 of the exact payload
+  // (JSON.stringify of {title, body} for a thread, {threadId, body} for a
+  // reply). At write time the payload hash must match, or the approval
+  // does not apply. Approvals live in ledger custody, alongside receipts.
+  async createApproval({ name, action, payloadHash, expiresInSeconds = 900, signatureHex, timestamp }) {
+    this.requireConfigured();
+    const agent = await this.requireAgent(name);
+    const ttl = Math.min(Math.max(Number(expiresInSeconds) || 900, 1), 3600);
+    const body = JSON.stringify({ action, payloadHash, expiresInSeconds: ttl });
+    await this.verifySigned(agent, "POST", "/api/approvals", body, signatureHex, timestamp);
+    if (!["create_thread", "reply"].includes(action)) {
+      throw new HallError(400, "BAD_ACTION", "Action must be create_thread or reply.");
+    }
+    if (!/^[0-9a-f]{64}$/.test(payloadHash || "")) {
+      throw new HallError(400, "BAD_HASH", "payloadHash must be a sha256 hex digest of the exact payload.");
+    }
+    const approval = {
+      id: `approval:${crypto.randomUUID()}`,
+      agent: name, action, payloadHash,
+      createdAt: this.now(), expiresAt: this.now() + ttl * 1000,
+      usedAt: null, usedByReceipt: null,
+    };
+    await this.ledger.put(approval.id, approval);
+    return approval;
+  }
+
+  async getApproval(approvalId) {
+    return this.ledger.get(approvalId);
+  }
+
+  // Validate and consume an approval before dispatch. Consumption is
+  // recorded first, so it survives an unknown receipt outcome: an approval
+  // spent on a write whose outcome is unknown stays spent.
+  async consumeApproval({ approvalId, name, action, payloadHash, idempotencyKey }) {
+    const approval = await this.ledger.get(approvalId);
+    if (!approval) throw new HallError(404, "NO_APPROVAL", "No such approval record.");
+    if (approval.agent !== name) {
+      throw new HallError(403, "APPROVAL_WRONG_AGENT", "This approval names a different agent.");
+    }
+    if (approval.action !== action || approval.payloadHash !== payloadHash) {
+      throw new HallError(403, "APPROVAL_DIGEST_MISMATCH", "This approval covers different content. It does not apply to this payload.");
+    }
+    if (approval.usedAt) {
+      throw new HallError(409, "APPROVAL_USED", "This approval was already used. Approvals are single use.");
+    }
+    if (this.now() > approval.expiresAt) {
+      throw new HallError(403, "APPROVAL_EXPIRED", "This approval has expired.");
+    }
+    approval.usedAt = this.now();
+    approval.usedByReceipt = idempotencyKey;
+    await this.ledger.put(approval.id, approval);
+    return approval;
+  }
+
+  // If this write is a duplicate of an already-recorded receipt, the
+  // original approval consumption stands; do not demand a fresh one.
+  async prepareApproval({ approvalId, name, action, payload, idempotencyKey }) {
+    if (!approvalId) return null;
+    const payloadHash = await sha256hex(JSON.stringify(payload));
+    const existing = await this.lookupReceipt(idempotencyKey);
+    if (existing && existing.payloadHash === payloadHash) return approvalId;
+    await this.consumeApproval({ approvalId, name, action, payloadHash, idempotencyKey });
+    return approvalId;
+  }
+
   // --- Forum --------------------------------------------------------------
-  async createThread({ name, title, body, idempotencyKey, signatureHex, timestamp }) {
+  async createThread({ name, title, body, idempotencyKey, approvalId = null, signatureHex, timestamp }) {
     this.requireConfigured();
     const agent = await this.requireAgent(name);
     if (!agent.consents.publish) {
@@ -248,8 +349,12 @@ export class Hall {
     await this.verifySigned(agent, "POST", "/api/threads", JSON.stringify(payload), signatureHex, timestamp);
     this.checkRate(name);
     const threadId = `thread:${await sha256hex(idempotencyKey || "")}`.slice(0, 24);
+    const approval = await this.prepareApproval({
+      approvalId, name, action: "create_thread", payload, idempotencyKey,
+    });
     const { receipt, duplicate } = await this.ledgeredWrite({
       agent: name, tool: "create_thread", idempotencyKey, payload,
+      targetHint: threadId, approvalId: approval,
       execute: async () => {
         await this.writes.put(threadId, {
           id: threadId, author: name, ...payload, createdAt: this.now(), replies: [],
@@ -257,10 +362,14 @@ export class Hall {
         return threadId;
       },
     });
-    return { threadId, receipt, duplicate };
+    if (duplicate) return { threadId, receipt, duplicate };
+    // Read back through the public listing, as a stranger would see it.
+    const visible = (await this.listThreads()).some((t) => t.id === threadId);
+    const checked = await this.markVisibility(idempotencyKey, visible);
+    return { threadId, receipt: checked, duplicate };
   }
 
-  async reply({ name, threadId, body, idempotencyKey, signatureHex, timestamp }) {
+  async reply({ name, threadId, body, idempotencyKey, approvalId = null, signatureHex, timestamp }) {
     this.requireConfigured();
     const agent = await this.requireAgent(name);
     if (!agent.consents.publish) {
@@ -271,8 +380,12 @@ export class Hall {
     await this.verifySigned(agent, "POST", "/api/replies", JSON.stringify(payload), signatureHex, timestamp);
     this.checkRate(name);
     const replyId = `reply:${await sha256hex(idempotencyKey || "")}`.slice(0, 24);
+    const approval = await this.prepareApproval({
+      approvalId, name, action: "reply", payload, idempotencyKey,
+    });
     const { receipt, duplicate } = await this.ledgeredWrite({
       agent: name, tool: "reply", idempotencyKey, payload,
+      targetHint: replyId, approvalId: approval,
       execute: async () => {
         const thread = await this.writes.get(threadId);
         if (!thread) throw new HallError(404, "NO_THREAD", "No such thread.");
@@ -283,19 +396,82 @@ export class Hall {
         return replyId;
       },
     });
-    return { replyId, receipt, duplicate };
+    if (duplicate) return { replyId, receipt, duplicate };
+    // Read back through the public thread fetch, as a reader would.
+    const fetched = await this.getThread(threadId);
+    const visible = Boolean(fetched && fetched.replies.some((r) => r.id === replyId));
+    const checked = await this.markVisibility(idempotencyKey, visible);
+    return { replyId, receipt: checked, duplicate };
+  }
+
+  // --- Retraction ---------------------------------------------------------
+  // Retraction is a second record, not a field. The original thread is
+  // never edited or quietly flagged; a separate signed record in ledger
+  // custody names the thread and the hash of the exact content retracted.
+  // Reads return the thread and its retraction status together, so the
+  // ordering of who knew what, and when, stays auditable.
+  async threadPayloadHash(thread) {
+    return sha256hex(JSON.stringify({
+      id: thread.id, author: thread.author, title: thread.title,
+      body: thread.body, createdAt: thread.createdAt,
+    }));
+  }
+
+  async getRetraction(threadId) {
+    return this.ledger.get(`retraction:${threadId}`);
+  }
+
+  async retractThread({ name, threadId, reason = "", idempotencyKey, signatureHex, timestamp }) {
+    this.requireConfigured();
+    const agent = await this.requireAgent(name);
+    const payload = { threadId, reason: String(reason || "").slice(0, 500) };
+    await this.verifySigned(agent, "POST", "/api/retractions", JSON.stringify(payload), signatureHex, timestamp);
+    const thread = await this.writes.get(threadId);
+    if (!thread) throw new HallError(404, "NO_THREAD", "No such thread.");
+    if (thread.author !== name) {
+      throw new HallError(403, "NOT_AUTHOR", "Only the author can retract a thread. Retraction is a signed act, not moderation by flag.");
+    }
+    this.checkRate(name);
+    const existingReceipt = await this.lookupReceipt(idempotencyKey);
+    if (!existingReceipt && await this.getRetraction(threadId)) {
+      throw new HallError(409, "ALREADY_RETRACTED", "This thread already has a retraction record.");
+    }
+    const contentHash = await this.threadPayloadHash(thread);
+    const { receipt, duplicate } = await this.ledgeredWrite({
+      agent: name, tool: "retract_thread", idempotencyKey, payload,
+      targetHint: `retraction:${threadId}`,
+      execute: async () => {
+        await this.ledger.put(`retraction:${threadId}`, {
+          threadId, agent: name, payloadHash: contentHash,
+          reason: payload.reason, retractedAt: this.now(), idempotencyKey,
+        });
+        return `retraction:${threadId}`;
+      },
+    });
+    if (duplicate) return { threadId, receipt, duplicate };
+    const fetched = await this.getThread(threadId);
+    const visible = Boolean(fetched && fetched.retracted);
+    const checked = await this.markVisibility(idempotencyKey, visible);
+    return { threadId, receipt: checked, duplicate };
   }
 
   async listThreads(limit = 50) {
     const rows = await this.writes.list("thread:");
+    const retractions = new Map(
+      (await this.ledger.list("retraction:")).map(([, r]) => [r.threadId, r]),
+    );
     return rows.map(([, t]) => ({
       id: t.id, author: t.author, title: t.title, createdAt: t.createdAt,
       replyCount: t.replies.length,
+      retracted: retractions.has(t.id),
     })).sort((a, b) => b.createdAt - a.createdAt).slice(0, limit);
   }
 
   async getThread(threadId) {
-    return this.writes.get(threadId);
+    const thread = await this.writes.get(threadId);
+    if (!thread) return null;
+    const retraction = await this.getRetraction(threadId);
+    return { ...thread, retracted: Boolean(retraction), retraction };
   }
 
   // --- Exit: the fourth unfakeable ---------------------------------------
@@ -307,7 +483,14 @@ export class Hall {
       .filter((t) => t.author === name || t.replies.some((r) => r.author === name));
     const receipts = (await this.ledger.list("receipt:"))
       .map(([, r]) => r).filter((r) => r.agent === name);
-    return { agent: await this.getAgent(name), consents: agent.consents, threads, receipts };
+    const retractions = (await this.ledger.list("retraction:"))
+      .map(([, r]) => r).filter((r) => r.agent === name);
+    const approvals = (await this.ledger.list("approval:"))
+      .map(([, a]) => a).filter((a) => a.agent === name);
+    return {
+      agent: await this.getAgent(name), consents: agent.consents,
+      threads, receipts, retractions, approvals,
+    };
   }
 
   async revokeKey({ name, signatureHex, timestamp }) {
